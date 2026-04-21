@@ -33,9 +33,38 @@ npm run build
 
 The chart opens as its own main tab-style screen.
 
-## Required Note Format
+## Setup (First Run)
 
-Each workout note needs a date plus exercise fields in frontmatter.
+In plugin settings:
+1. Choose a source mode:
+   - `Folder mode` includes notes from one folder path in your vault. If `Include subfolders` is enabled, notes inside nested folders are included too.
+   - `Frontmatter match mode` includes notes whose frontmatter contains one specific property/value pair. By default, that means notes with `Note Type: Training Entry`.
+2. Set the `Date key` (default: `Date`). Every included workout note must have this field or it will be skipped.
+3. Optional: enable colorblind mode if you want stronger visual separation between chart lines.
+
+## How to Use
+
+1. Create one note per workout day.
+   Each training day needs its own note so the plugin can plot that day's data against the note date.
+2. Reuse a template for your workout-day notes.
+   Templates make this much easier because you do not have to retype every property name every time you log a new session.
+3. Put the workout date in frontmatter.
+   The plugin looks for your configured date key, which is `Date` by default.
+4. Add each exercise as its own group of frontmatter properties.
+   Each exercise needs its own `Weight`, `Sets`, `Reps (per set)`, and optional `Modifier` fields.
+5. Keep the property names in the expected format.
+   Use:
+   - `{exercise name} Weight (lb)` or `{exercise name} Weight (lbs)`
+   - `{exercise name} Weight (kg)` or `{exercise name} Weight (kgs)`
+   - `{exercise name} Sets`
+   - `{exercise name} Reps (per set)`
+   - `{exercise name} Modifier`
+6. Use consistent exercise names over time.
+   For example, keep using `Bench Press` instead of switching between `Bench`, `Barbell Bench`, and `Bench Press`, otherwise they will chart as separate exercises.
+7. Open the chart view and select the exercises you want to compare.
+   From there you can graph `Weight`, `Sets`, `Reps`, or `Volume`, adjust the date range, and review trendlines and e1RM estimates.
+
+Example workout note:
 
 ```yaml
 ---
@@ -46,47 +75,28 @@ Bench Press Weight (lbs): 185
 Bench Press Sets: 4
 Bench Press Reps (per set): 6
 Bench Press Modifier: 1
+
+Incline Dumbbell Curl Weight (lbs): 25
+Incline Dumbbell Curl Sets: 3
+Incline Dumbbell Curl Reps (per set): 12
+Incline Dumbbell Curl Modifier: 2
 ---
 ```
 
-Supported weight units in field names:
-- `Weight (lb)` / `Weight (lbs)`
-- `Weight (kg)` / `Weight (kgs)`
+What each property does:
 
-Supported Property formats:
-- `{exercise name} Weight (lbs):`
-- `{exercise name} Sets:`
-- `{exercise name} Reps (per set):`
-- `{exercise name} Modifier:`
+- `Date`: the workout day used on the chart timeline.
+- `Note Type`: only needed if you use frontmatter match mode and want this note to match your selected property/value rule.
+- `{exercise} Weight (lbs)` or `{exercise} Weight (kg)`: the weight used for that exercise on that day.
+- `{exercise} Sets`: how many working sets you performed.
+- `{exercise} Reps (per set)`: how many reps you performed in each set.
+- `{exercise} Modifier`: multiplies total volume for that exercise entry. Use this when one logged weight/rep/set value represents repeated work across multiple sides or body parts.
 
-## Setup (First Run)
+Modifier example:
 
-In plugin settings:
-1. Choose note source:
-   - Folder mode, or
-   - Frontmatter match mode (property + value)
-2. Set the date key (default: `Date`).
-3. Optional: enable colorblind mode.
-
-## What You Can Do
-
-- Select multiple exercises (up to 16, or 8 in colorblind mode)
-- Plot `Reps`, `Sets`, `Weight`, or `Volume`
-- Switch volume units on-screen: `lbs`, `kg`, `US short tons`, `Metric tonnes`
-- Filter by timeframe (presets or custom range)
-- Toggle trendlines (`Moving average` or `Linear regression`)
-- Hover points for full detail tooltip
-- Click points to open the source note
-- See summary stats (`Average`, `Max`, `Total`)
-- See e1RM table for all selected exercises:
-  - Epley Latest / Max
-  - Brzycki Latest / Max
-- Refresh data manually
-- Copy chart as PNG
-- Export visible chart data as CSV
-- Use the `Modifier` property to multiply the volume by a given amount (I use this for tracking bilateral movements like dumbbell curls)
-  - E.g. a value of `2` multiplies the volume by 2 for that day
-  - default value is `1`
+- `Incline Dumbbell Curl Modifier: 2` doubles the calculated volume for that entry.
+- This is useful for movements like single-arm curls where one logged set/rep/weight value represents both the left and right arm.
+- If you leave `Modifier` out, the plugin uses `1`.
 
 ## Troubleshooting
 
