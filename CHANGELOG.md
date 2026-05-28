@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 - Fixed PNG export readability across light and dark Obsidian themes by automatically choosing export text and axis colors from the current chart background.
 - Added automatic chart width fitting with a persisted chart size slider so users can adjust the graph scale for different screen sizes.
 

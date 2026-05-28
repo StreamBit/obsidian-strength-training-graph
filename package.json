@@ -1,6 +1,6 @@
 {
   "name": "strength-training-graphs",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Obsidian plugin that plots strength training metrics from frontmatter.",
   "private": true,
   "scripts": {
