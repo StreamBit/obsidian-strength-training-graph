@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     customEndISO: "",
     exerciseSearchQuery: "",
     volumeDisplayUnit: "lbs",
+    chartZoomPercent: 100,
   },
 };
 

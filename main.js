@@ -47,7 +47,8 @@ var DEFAULT_SETTINGS = {
     customStartISO: "",
     customEndISO: "",
     exerciseSearchQuery: "",
-    volumeDisplayUnit: "lbs"
+    volumeDisplayUnit: "lbs",
+    chartZoomPercent: 100
   }
 };
 var StrengthTrainingGraphsSettingTab = class extends import_obsidian.PluginSettingTab {
@@ -455,6 +456,11 @@ var VIEW_TYPE_STRENGTH_CHARTS = "strength-training-graphs-view";
 var MAX_EXERCISES_STANDARD = 16;
 var MAX_EXERCISES_COLORBLIND = 8;
 var DAY_MS = 24 * 60 * 60 * 1e3;
+var MIN_CHART_ZOOM_PERCENT = 75;
+var MAX_CHART_ZOOM_PERCENT = 160;
+var DEFAULT_CHART_ZOOM_PERCENT = 100;
+var MIN_CHART_WIDTH = 320;
+var MAX_AUTO_CHART_WIDTH = 1400;
 var COLORS = ["#2563eb", "#16a34a", "#dc2626", "#ea580c", "#0f766e", "#9333ea", "#ca8a04", "#6b7280"];
 var LINE_STYLES = ["", "8 4", "2 4", "12 4", "1 3", "8 3 2 3", "4 2 1 2", "10 2 2 2"];
 function parseISOToUtcMs(iso) {
@@ -582,6 +588,40 @@ function sanitizeVolumeUnit(raw) {
 function sanitizeTrendline(raw) {
   return raw === "linearRegression" ? "linearRegression" : "movingAverage";
 }
+function sanitizeChartZoom(raw) {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed))
+    return DEFAULT_CHART_ZOOM_PERCENT;
+  return Math.max(MIN_CHART_ZOOM_PERCENT, Math.min(MAX_CHART_ZOOM_PERCENT, Math.round(parsed)));
+}
+function parseCssColor(color) {
+  const trimmed = color.trim();
+  const hexMatch = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    const fullHex = hex.length === 3 ? hex.split("").map((part) => `${part}${part}`).join("") : hex;
+    return {
+      r: Number.parseInt(fullHex.slice(0, 2), 16),
+      g: Number.parseInt(fullHex.slice(2, 4), 16),
+      b: Number.parseInt(fullHex.slice(4, 6), 16)
+    };
+  }
+  const rgbMatch = trimmed.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+  if (!rgbMatch)
+    return void 0;
+  return {
+    r: Math.max(0, Math.min(255, Number(rgbMatch[1]))),
+    g: Math.max(0, Math.min(255, Number(rgbMatch[2]))),
+    b: Math.max(0, Math.min(255, Number(rgbMatch[3])))
+  };
+}
+function relativeLuminance(color) {
+  const channel = (value) => {
+    const normalized = value / 255;
+    return normalized <= 0.03928 ? normalized / 12.92 : Math.pow((normalized + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+}
 function toLocalIsoString(iso) {
   if (!iso)
     return "n/a";
@@ -602,9 +642,13 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
     this.customEndISO = "";
     this.exerciseSearchQuery = "";
     this.volumeDisplayUnit = "lbs";
+    this.chartZoomPercent = DEFAULT_CHART_ZOOM_PERCENT;
     this.currentSvg = null;
     this.currentExportDetails = null;
     this.currentTooltip = null;
+    this.chartResizeObserver = null;
+    this.renderTimer = null;
+    this.lastAutoChartWidth = 0;
     this.lastVisibleRows = [];
     this.plugin = plugin;
     this.loadStateFromSettings();
@@ -620,6 +664,12 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
   }
   async onClose() {
     this.destroyTooltip();
+    this.chartResizeObserver?.disconnect();
+    this.chartResizeObserver = null;
+    if (this.renderTimer !== null) {
+      clearTimeout(this.renderTimer);
+      this.renderTimer = null;
+    }
   }
   getSelectionCap() {
     return this.plugin.settings.colorblindMode ? MAX_EXERCISES_COLORBLIND : MAX_EXERCISES_STANDARD;
@@ -635,6 +685,7 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
     this.customEndISO = state.customEndISO ?? "";
     this.exerciseSearchQuery = state.exerciseSearchQuery ?? "";
     this.volumeDisplayUnit = sanitizeVolumeUnit(state.volumeDisplayUnit);
+    this.chartZoomPercent = sanitizeChartZoom(state.chartZoomPercent);
     this.enforceSelectionCap(false);
   }
   persistState() {
@@ -647,7 +698,8 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
       customStartISO: this.customStartISO,
       customEndISO: this.customEndISO,
       exerciseSearchQuery: this.exerciseSearchQuery,
-      volumeDisplayUnit: this.volumeDisplayUnit
+      volumeDisplayUnit: this.volumeDisplayUnit,
+      chartZoomPercent: this.chartZoomPercent
     };
     this.plugin.settings.chartViewState = state;
     void this.plugin.saveSettings();
@@ -790,28 +842,62 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
     this.currentTooltip?.remove();
     this.currentTooltip = null;
   }
+  requestRender() {
+    if (this.renderTimer !== null)
+      clearTimeout(this.renderTimer);
+    this.renderTimer = setTimeout(() => {
+      this.renderTimer = null;
+      this.render();
+    }, 120);
+  }
   getThemeColor(cssVar, fallback) {
     return getComputedStyle(this.containerEl).getPropertyValue(cssVar).trim() || fallback;
   }
-  getExportSvgString() {
+  getReadableInkColor(backgroundColor) {
+    const parsed = parseCssColor(backgroundColor);
+    if (!parsed)
+      return this.getThemeColor("--text-normal", "#111827");
+    return relativeLuminance(parsed) > 0.42 ? "#111827" : "#ffffff";
+  }
+  getAutoChartWidth(chartEl) {
+    const chartRectWidth = chartEl.getBoundingClientRect().width;
+    const chartStyle = getComputedStyle(chartEl);
+    const horizontalPadding = Number.parseFloat(chartStyle.paddingLeft || "0") + Number.parseFloat(chartStyle.paddingRight || "0");
+    const availableWidth = (Number.isFinite(chartRectWidth) && chartRectWidth > 0 ? chartRectWidth : chartEl.clientWidth) - horizontalPadding;
+    return Math.max(MIN_CHART_WIDTH, Math.min(MAX_AUTO_CHART_WIDTH, Math.round(availableWidth || 680)));
+  }
+  watchChartSize(chartEl) {
+    this.chartResizeObserver?.disconnect();
+    this.chartResizeObserver = null;
+    if (typeof ResizeObserver === "undefined")
+      return;
+    this.chartResizeObserver = new ResizeObserver(() => {
+      const nextAutoWidth = this.getAutoChartWidth(chartEl);
+      if (Math.abs(nextAutoWidth - this.lastAutoChartWidth) <= 8)
+        return;
+      this.lastAutoChartWidth = nextAutoWidth;
+      this.requestRender();
+    });
+    this.chartResizeObserver.observe(chartEl);
+  }
+  getExportSvgString(inkColor, backgroundColor) {
     if (!this.currentSvg)
       return "";
     const exportSvg = this.currentSvg.cloneNode(true);
-    const exportInkColor = "#ffffff";
     exportSvg.querySelectorAll("text").forEach((el) => {
-      el.setAttribute("fill", exportInkColor);
+      el.setAttribute("fill", inkColor);
     });
     exportSvg.querySelectorAll("line").forEach((el) => {
       const stroke = el.getAttribute("stroke");
       if (stroke === "var(--text-normal)") {
-        el.setAttribute("stroke", exportInkColor);
+        el.setAttribute("stroke", inkColor);
       } else if (stroke === "var(--background-modifier-border)") {
-        el.setAttribute("stroke", exportInkColor);
+        el.setAttribute("stroke", inkColor);
         el.setAttribute("opacity", "0.18");
       }
     });
     exportSvg.querySelectorAll("circle").forEach((el) => {
-      el.setAttribute("fill", exportInkColor);
+      el.setAttribute("fill", backgroundColor);
     });
     return new XMLSerializer().serializeToString(exportSvg);
   }
@@ -893,7 +979,9 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
       new import_obsidian2.Notice("No chart available to copy.");
       return;
     }
-    const svgString = this.getExportSvgString();
+    const backgroundColor = this.getThemeColor("--background-primary", "#ffffff");
+    const exportInkColor = this.getReadableInkColor(backgroundColor);
+    const svgString = this.getExportSvgString(exportInkColor, backgroundColor);
     const svgBlob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
     const svgUrl = URL.createObjectURL(svgBlob);
     try {
@@ -932,8 +1020,6 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
       const ctx = canvas.getContext("2d");
       if (!ctx)
         throw new Error("Unable to prepare canvas.");
-      const backgroundColor = this.getThemeColor("--background-primary", "#ffffff");
-      const exportInkColor = "#ffffff";
       ctx.fillStyle = backgroundColor;
       ctx.fillRect(0, 0, width, height);
       if (details) {
@@ -1264,6 +1350,22 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
       this.persistState();
       this.render();
     });
+    const zoomGroup = controlsEl.createDiv({ cls: "stg-control-group stg-zoom-control" });
+    zoomGroup.createSpan({ cls: "stg-group-label", text: "Chart size" });
+    const zoomInput = zoomGroup.createEl("input", { type: "range", cls: "stg-zoom-slider" });
+    zoomInput.min = String(MIN_CHART_ZOOM_PERCENT);
+    zoomInput.max = String(MAX_CHART_ZOOM_PERCENT);
+    zoomInput.step = "5";
+    zoomInput.value = String(this.chartZoomPercent);
+    const zoomValue = zoomGroup.createSpan({ cls: "stg-zoom-value", text: `${this.chartZoomPercent}%` });
+    zoomInput.addEventListener("input", () => {
+      zoomValue.setText(`${sanitizeChartZoom(zoomInput.value)}%`);
+    });
+    zoomInput.addEventListener("change", () => {
+      this.chartZoomPercent = sanitizeChartZoom(zoomInput.value);
+      this.persistState();
+      this.render();
+    });
     const actionsGroup = controlsEl.createDiv({ cls: "stg-control-group stg-control-actions" });
     const refreshBtn = actionsGroup.createEl("button", {
       text: this.plugin.indexingStatus.isReindexing ? "Refreshing..." : "Refresh Data"
@@ -1286,6 +1388,8 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
   }
   renderChart(chartEl, summaryEl, e1rmEl, diagnosticsEl, allExercises) {
     this.destroyTooltip();
+    this.chartResizeObserver?.disconnect();
+    this.chartResizeObserver = null;
     chartEl.empty();
     summaryEl.empty();
     this.currentSvg = null;
@@ -1389,9 +1493,12 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
       item.createDiv({ text: s.exerciseName });
     }
     const host = chartEl.createDiv({ cls: "stg-chart-host" });
-    const measuredWidth = host.clientWidth || chartEl.clientWidth || 680;
-    const width = Math.max(320, measuredWidth);
+    const autoWidth = this.getAutoChartWidth(chartEl);
+    this.lastAutoChartWidth = autoWidth;
+    this.watchChartSize(chartEl);
+    const width = Math.max(MIN_CHART_WIDTH, Math.round(autoWidth * (this.chartZoomPercent / 100)));
     const height = width < 500 ? 320 : 420;
+    host.style.width = `${width}px`;
     const margin = { top: 16, right: 20, bottom: 44, left: 68 };
     const plotWidth = width - margin.left - margin.right;
     const plotHeight = height - margin.top - margin.bottom;
@@ -1408,7 +1515,7 @@ var StrengthChartsView = class extends import_obsidian2.ItemView {
     const yToPx = (y) => margin.top + (1 - (y - yFloor) / (yCeil - yFloor)) * plotHeight;
     const svg = createSvgEl("svg", {
       viewBox: `0 0 ${width} ${height}`,
-      width: "100%",
+      width: String(width),
       height: String(height),
       role: "img",
       "aria-label": "Strength progression chart"

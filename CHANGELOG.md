@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed PNG export readability across light and dark Obsidian themes by automatically choosing export text and axis colors from the current chart background.
+- Added automatic chart width fitting with a persisted chart size slider so users can adjust the graph scale for different screen sizes.
+
 ## 0.1.1
 
 - Reworked the README setup and usage guidance so it clearly explains folder mode, frontmatter match mode, one-note-per-workout-day logging, and the required exercise frontmatter fields.

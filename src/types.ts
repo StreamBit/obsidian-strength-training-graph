@@ -18,6 +18,7 @@ export interface ChartViewState {
   customEndISO: string;
   exerciseSearchQuery: string;
   volumeDisplayUnit: VolumeDisplayUnit;
+  chartZoomPercent: number;
 }
 
 export interface ParseDiagnostics {

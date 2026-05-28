@@ -16,6 +16,11 @@ export const VIEW_TYPE_STRENGTH_CHARTS = "strength-training-graphs-view";
 const MAX_EXERCISES_STANDARD = 16;
 const MAX_EXERCISES_COLORBLIND = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MIN_CHART_ZOOM_PERCENT = 75;
+const MAX_CHART_ZOOM_PERCENT = 160;
+const DEFAULT_CHART_ZOOM_PERCENT = 100;
+const MIN_CHART_WIDTH = 320;
+const MAX_AUTO_CHART_WIDTH = 1400;
 const COLORS = ["#2563eb", "#16a34a", "#dc2626", "#ea580c", "#0f766e", "#9333ea", "#ca8a04", "#6b7280"];
 const LINE_STYLES = ["", "8 4", "2 4", "12 4", "1 3", "8 3 2 3", "4 2 1 2", "10 2 2 2"];
 
@@ -188,6 +193,48 @@ function sanitizeTrendline(raw: string): Exclude<TrendlineType, "none"> {
   return raw === "linearRegression" ? "linearRegression" : "movingAverage";
 }
 
+function sanitizeChartZoom(raw: unknown): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_CHART_ZOOM_PERCENT;
+  return Math.max(MIN_CHART_ZOOM_PERCENT, Math.min(MAX_CHART_ZOOM_PERCENT, Math.round(parsed)));
+}
+
+function parseCssColor(color: string): { r: number; g: number; b: number } | undefined {
+  const trimmed = color.trim();
+  const hexMatch = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    const fullHex =
+      hex.length === 3
+        ? hex
+            .split("")
+            .map((part) => `${part}${part}`)
+            .join("")
+        : hex;
+    return {
+      r: Number.parseInt(fullHex.slice(0, 2), 16),
+      g: Number.parseInt(fullHex.slice(2, 4), 16),
+      b: Number.parseInt(fullHex.slice(4, 6), 16),
+    };
+  }
+
+  const rgbMatch = trimmed.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+  if (!rgbMatch) return undefined;
+  return {
+    r: Math.max(0, Math.min(255, Number(rgbMatch[1]))),
+    g: Math.max(0, Math.min(255, Number(rgbMatch[2]))),
+    b: Math.max(0, Math.min(255, Number(rgbMatch[3]))),
+  };
+}
+
+function relativeLuminance(color: { r: number; g: number; b: number }): number {
+  const channel = (value: number): number => {
+    const normalized = value / 255;
+    return normalized <= 0.03928 ? normalized / 12.92 : Math.pow((normalized + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+}
+
 function toLocalIsoString(iso: string | undefined): string {
   if (!iso) return "n/a";
   const d = new Date(iso);
@@ -207,10 +254,14 @@ export class StrengthChartsView extends ItemView {
   customEndISO = "";
   exerciseSearchQuery = "";
   volumeDisplayUnit: VolumeDisplayUnit = "lbs";
+  chartZoomPercent = DEFAULT_CHART_ZOOM_PERCENT;
 
   private currentSvg: SVGSVGElement | null = null;
   private currentExportDetails: ChartExportDetails | null = null;
   private currentTooltip: HTMLDivElement | null = null;
+  private chartResizeObserver: ResizeObserver | null = null;
+  private renderTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastAutoChartWidth = 0;
   private lastVisibleRows: CsvExportRow[] = [];
 
   constructor(leaf: WorkspaceLeaf, plugin: StrengthTrainingGraphsPlugin) {
@@ -233,6 +284,12 @@ export class StrengthChartsView extends ItemView {
 
   async onClose(): Promise<void> {
     this.destroyTooltip();
+    this.chartResizeObserver?.disconnect();
+    this.chartResizeObserver = null;
+    if (this.renderTimer !== null) {
+      clearTimeout(this.renderTimer);
+      this.renderTimer = null;
+    }
   }
 
   private getSelectionCap(): number {
@@ -250,6 +307,7 @@ export class StrengthChartsView extends ItemView {
     this.customEndISO = state.customEndISO ?? "";
     this.exerciseSearchQuery = state.exerciseSearchQuery ?? "";
     this.volumeDisplayUnit = sanitizeVolumeUnit(state.volumeDisplayUnit);
+    this.chartZoomPercent = sanitizeChartZoom(state.chartZoomPercent);
     this.enforceSelectionCap(false);
   }
 
@@ -264,6 +322,7 @@ export class StrengthChartsView extends ItemView {
       customEndISO: this.customEndISO,
       exerciseSearchQuery: this.exerciseSearchQuery,
       volumeDisplayUnit: this.volumeDisplayUnit,
+      chartZoomPercent: this.chartZoomPercent,
     };
     this.plugin.settings.chartViewState = state;
     void this.plugin.saveSettings();
@@ -420,32 +479,69 @@ export class StrengthChartsView extends ItemView {
     this.currentTooltip = null;
   }
 
+  private requestRender(): void {
+    if (this.renderTimer !== null) clearTimeout(this.renderTimer);
+    this.renderTimer = setTimeout(() => {
+      this.renderTimer = null;
+      this.render();
+    }, 120);
+  }
+
   private getThemeColor(cssVar: string, fallback: string): string {
     return getComputedStyle(this.containerEl).getPropertyValue(cssVar).trim() || fallback;
   }
 
-  private getExportSvgString(): string {
+  private getReadableInkColor(backgroundColor: string): string {
+    const parsed = parseCssColor(backgroundColor);
+    if (!parsed) return this.getThemeColor("--text-normal", "#111827");
+    return relativeLuminance(parsed) > 0.42 ? "#111827" : "#ffffff";
+  }
+
+  private getAutoChartWidth(chartEl: HTMLDivElement): number {
+    const chartRectWidth = chartEl.getBoundingClientRect().width;
+    const chartStyle = getComputedStyle(chartEl);
+    const horizontalPadding =
+      Number.parseFloat(chartStyle.paddingLeft || "0") + Number.parseFloat(chartStyle.paddingRight || "0");
+    const availableWidth =
+      (Number.isFinite(chartRectWidth) && chartRectWidth > 0 ? chartRectWidth : chartEl.clientWidth) - horizontalPadding;
+    return Math.max(MIN_CHART_WIDTH, Math.min(MAX_AUTO_CHART_WIDTH, Math.round(availableWidth || 680)));
+  }
+
+  private watchChartSize(chartEl: HTMLDivElement): void {
+    this.chartResizeObserver?.disconnect();
+    this.chartResizeObserver = null;
+    if (typeof ResizeObserver === "undefined") return;
+
+    this.chartResizeObserver = new ResizeObserver(() => {
+      const nextAutoWidth = this.getAutoChartWidth(chartEl);
+      if (Math.abs(nextAutoWidth - this.lastAutoChartWidth) <= 8) return;
+      this.lastAutoChartWidth = nextAutoWidth;
+      this.requestRender();
+    });
+    this.chartResizeObserver.observe(chartEl);
+  }
+
+  private getExportSvgString(inkColor: string, backgroundColor: string): string {
     if (!this.currentSvg) return "";
 
     const exportSvg = this.currentSvg.cloneNode(true) as SVGSVGElement;
-    const exportInkColor = "#ffffff";
 
     exportSvg.querySelectorAll("text").forEach((el) => {
-      el.setAttribute("fill", exportInkColor);
+      el.setAttribute("fill", inkColor);
     });
 
     exportSvg.querySelectorAll("line").forEach((el) => {
       const stroke = el.getAttribute("stroke");
       if (stroke === "var(--text-normal)") {
-        el.setAttribute("stroke", exportInkColor);
+        el.setAttribute("stroke", inkColor);
       } else if (stroke === "var(--background-modifier-border)") {
-        el.setAttribute("stroke", exportInkColor);
+        el.setAttribute("stroke", inkColor);
         el.setAttribute("opacity", "0.18");
       }
     });
 
     exportSvg.querySelectorAll("circle").forEach((el) => {
-      el.setAttribute("fill", exportInkColor);
+      el.setAttribute("fill", backgroundColor);
     });
 
     return new XMLSerializer().serializeToString(exportSvg);
@@ -558,7 +654,9 @@ export class StrengthChartsView extends ItemView {
       return;
     }
 
-    const svgString = this.getExportSvgString();
+    const backgroundColor = this.getThemeColor("--background-primary", "#ffffff");
+    const exportInkColor = this.getReadableInkColor(backgroundColor);
+    const svgString = this.getExportSvgString(exportInkColor, backgroundColor);
     const svgBlob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
     const svgUrl = URL.createObjectURL(svgBlob);
 
@@ -597,8 +695,6 @@ export class StrengthChartsView extends ItemView {
       canvas.height = height;
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("Unable to prepare canvas.");
-      const backgroundColor = this.getThemeColor("--background-primary", "#ffffff");
-      const exportInkColor = "#ffffff";
       ctx.fillStyle = backgroundColor;
       ctx.fillRect(0, 0, width, height);
 
@@ -978,6 +1074,23 @@ export class StrengthChartsView extends ItemView {
       this.render();
     });
 
+    const zoomGroup = controlsEl.createDiv({ cls: "stg-control-group stg-zoom-control" });
+    zoomGroup.createSpan({ cls: "stg-group-label", text: "Chart size" });
+    const zoomInput = zoomGroup.createEl("input", { type: "range", cls: "stg-zoom-slider" });
+    zoomInput.min = String(MIN_CHART_ZOOM_PERCENT);
+    zoomInput.max = String(MAX_CHART_ZOOM_PERCENT);
+    zoomInput.step = "5";
+    zoomInput.value = String(this.chartZoomPercent);
+    const zoomValue = zoomGroup.createSpan({ cls: "stg-zoom-value", text: `${this.chartZoomPercent}%` });
+    zoomInput.addEventListener("input", () => {
+      zoomValue.setText(`${sanitizeChartZoom(zoomInput.value)}%`);
+    });
+    zoomInput.addEventListener("change", () => {
+      this.chartZoomPercent = sanitizeChartZoom(zoomInput.value);
+      this.persistState();
+      this.render();
+    });
+
     const actionsGroup = controlsEl.createDiv({ cls: "stg-control-group stg-control-actions" });
     const refreshBtn = actionsGroup.createEl("button", {
       text: this.plugin.indexingStatus.isReindexing ? "Refreshing..." : "Refresh Data",
@@ -1010,6 +1123,8 @@ export class StrengthChartsView extends ItemView {
     allExercises: string[]
   ): void {
     this.destroyTooltip();
+    this.chartResizeObserver?.disconnect();
+    this.chartResizeObserver = null;
     chartEl.empty();
     summaryEl.empty();
     this.currentSvg = null;
@@ -1124,9 +1239,12 @@ export class StrengthChartsView extends ItemView {
     }
 
     const host = chartEl.createDiv({ cls: "stg-chart-host" });
-    const measuredWidth = host.clientWidth || chartEl.clientWidth || 680;
-    const width = Math.max(320, measuredWidth);
+    const autoWidth = this.getAutoChartWidth(chartEl);
+    this.lastAutoChartWidth = autoWidth;
+    this.watchChartSize(chartEl);
+    const width = Math.max(MIN_CHART_WIDTH, Math.round(autoWidth * (this.chartZoomPercent / 100)));
     const height = width < 500 ? 320 : 420;
+    host.style.width = `${width}px`;
     const margin = { top: 16, right: 20, bottom: 44, left: 68 };
     const plotWidth = width - margin.left - margin.right;
     const plotHeight = height - margin.top - margin.bottom;
@@ -1146,7 +1264,7 @@ export class StrengthChartsView extends ItemView {
 
     const svg = createSvgEl("svg", {
       viewBox: `0 0 ${width} ${height}`,
-      width: "100%",
+      width: String(width),
       height: String(height),
       role: "img",
       "aria-label": "Strength progression chart",
